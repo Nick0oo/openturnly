@@ -1,10 +1,16 @@
-import { customerAdminSchema, customerImportSchema, customerPatchSchema } from "@openturnly/core";
+import {
+  customerAdminSchema,
+  customerImportSchema,
+  customerPatchSchema,
+  normalizePhone,
+} from "@openturnly/core";
 import { and, asc, desc, eq, ilike, ne, or, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { z } from "zod";
 import { appointments, customers, deposits, sales } from "../db/schema.ts";
 import { newCustomerShortId } from "../lib/codes.ts";
 import { importCustomers } from "../lib/customer-import.ts";
+import { businessCountry } from "../lib/holidays.ts";
 import { apiError, type BusinessEnv, type Deps, parseBody } from "../lib/http.ts";
 
 /**
@@ -51,7 +57,7 @@ export function customerRoutes({ db }: Deps) {
   return (
     new Hono<BusinessEnv>()
       /**
-       * All customers with their visit counts, or with `?q=` the first matches by name,
+       * All customers with their visit counts, the newest first, or with `?q=` the first matches by name,
        * phone or email (what the new-appointment form uses). Professionals can only search.
        */
       .get("/", async (c) => {
@@ -61,12 +67,15 @@ export function customerRoutes({ db }: Deps) {
         }
         const pattern = `%${q.replace(/[%_\\]/g, (char) => `\\${char}`)}%`;
         const digits = q.replace(/\D/g, "");
+        // A whole number is looked for the way it's stored, however it was written.
+        const phone = normalizePhone(q, businessCountry(c.get("business")) ?? undefined);
         const search = q
           ? or(
               sql`(${customers.firstName} || ' ' || ${customers.lastName}) ilike ${pattern}`,
               ilike(customers.email, pattern),
               ilike(customers.document, pattern),
               digits.length >= 3 ? ilike(customers.phone, `%${digits}%`) : undefined,
+              phone ? eq(customers.phone, phone) : undefined,
             )
           : undefined;
         const rows = await db
@@ -99,7 +108,12 @@ export function customerRoutes({ db }: Deps) {
           .leftJoin(appointments, eq(appointments.customerId, customers.id))
           .where(and(eq(customers.businessId, c.get("business").id), search))
           .groupBy(customers.id)
-          .orderBy(asc(customers.firstName), asc(customers.lastName))
+          .orderBy(
+            desc(customers.createdAt),
+            // Those imported together share the moment.
+            asc(customers.firstName),
+            asc(customers.lastName),
+          )
           .limit(q ? 20 : 10_000);
         return c.json({ customers: rows });
       })
