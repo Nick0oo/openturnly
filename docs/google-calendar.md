@@ -25,7 +25,8 @@ aren't brought back.
     they want.
 - With separate calendars, OpenTurnly creates one calendar per business, named after the business (and renamed
   with it), in the business's time zone. It can be hidden or recoloured like any other calendar.
-- Each event is titled with the customer's name and the service. Its description has the
+- Each event is titled with the customer's name and the service, or in the main calendar, with
+  the business and the customer. Its description has the
   customer's phone and email, the service, the professional, where it is, the price, the booking
   code, the answers to the booking form's questions and a link to the agenda.
 - New, moved and cancelled appointments are written while the change is made. When Google
@@ -43,6 +44,11 @@ counts what Google shows as **Busy**; events marked **Free**, declined invitatio
 locations don't count, and an all-day event marked busy takes the day. What's read is kept in
 memory for up to a minute, never stored, and read again when an appointment is booked. If Google
 doesn't answer, booking goes on with OpenTurnly's own agenda.
+
+Those hours also show greyed in the calendar, as **Busy** with the professional's name: owners
+and admins see everyone's, professionals only their own. Titles, descriptions and guests aren't
+asked for, so nobody sees what they are. They're changed in Google, and **Busy in Google** hides
+them.
 
 Each person can turn it off per business in **My account**: **Don't offer my busy hours**.
 
