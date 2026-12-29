@@ -1,5 +1,5 @@
 import type { McpServer } from "@modelcontextprotocol/server";
-import { addDays, slotsBetween, todayIn, visibleSlots } from "@openturnly/core";
+import { addDays, slotsBetween, splitFullName, todayIn, visibleSlots } from "@openturnly/core";
 import { and, asc, eq, gte, isNull, lte } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -62,6 +62,23 @@ type Catalog = {
   professionals: { id: string; name: string; serviceIds: string[]; active?: boolean }[];
   locations?: { id: string; name: string; serviceIds: string[] }[];
 };
+
+/**
+ * Agents sometimes send a question's text instead of its id: both work. An answer to a
+ * question that doesn't exist is refused, so it isn't lost without anyone noticing.
+ */
+function byQuestionId(questions: { id: string; label: string }[], answers: Record<string, string>) {
+  const plain = (text: string) => text.trim().toLowerCase();
+  return Object.fromEntries(
+    Object.entries(answers).map(([key, value]) => {
+      const question =
+        questions.find((item) => item.id === key) ??
+        questions.find((item) => plain(item.label) === plain(key));
+      if (!question) throw new ToolError("question_not_found", { [key]: "not_found" });
+      return [question.id, value];
+    }),
+  );
+}
 
 /**
  * The business's tools for one access key. Agent keys get what a receptionist talking to
@@ -302,7 +319,7 @@ export function registerTools(server: McpServer, ctx: ToolContext) {
               : `Yes, up to ${business.customerChangeNoticeMin} minutes before the appointment, with the booking code and their phone or email.`,
         },
         booking_needs: {
-          name: "first and last name",
+          name: "full name: given and family names",
           phone: form.phone,
           email: form.email,
           questions: form.questions,
@@ -443,14 +460,28 @@ export function registerTools(server: McpServer, ctx: ToolContext) {
   // --- Appointments ------------------------------------------------------------------
 
   const customerInput = z.object({
-    first_name: z.string().min(1),
-    last_name: z.string().min(1),
+    name: z
+      .string()
+      .optional()
+      .describe("Full name, given and family names: ask for the family name if it's missing"),
+    first_name: z.string().optional().describe("Instead of name, when you have them apart"),
+    last_name: z.string().optional().describe("Goes with first_name"),
     phone: z
       .string()
       .optional()
-      .describe("Mobile number; local numbers use the business's country"),
+      .describe(
+        "Mobile number with its country code (+57 300 123 4567); without one it's read as the business's country",
+      ),
     email: z.string().optional(),
   });
+  /** The two parts customers are kept with, from either way of sending the name. */
+  const nameOf = (customer: z.infer<typeof customerInput>) => {
+    const parts = customer.name ? splitFullName(customer.name) : null;
+    return {
+      firstName: customer.first_name || (parts?.firstName ?? ""),
+      lastName: customer.last_name || (parts?.lastName ?? ""),
+    };
+  };
 
   if (admin) {
     tool(
@@ -458,7 +489,7 @@ export function registerTools(server: McpServer, ctx: ToolContext) {
       {
         title: "Book an appointment",
         description:
-          "Books an appointment for a customer: an existing one (customer_id) or new details, matched to existing customers by phone or email. The business's own rules apply (opening hours, other bookings), not the customers' minimum notice. Returns the booking code.",
+          "Books an appointment for a customer: an existing one (customer_id) or new details, matched to existing customers by phone or email. The business's own rules apply (opening hours, other bookings), not the customers' minimum notice. Returns the booking code and, for an online service, the video call's meeting_link.",
         input: z.object({
           location_id: locationId,
           service_id: id,
@@ -483,8 +514,7 @@ export function registerTools(server: McpServer, ctx: ToolContext) {
               ? { customerId: args.customer_id }
               : {
                   customer: args.customer && {
-                    firstName: args.customer.first_name,
-                    lastName: args.customer.last_name,
+                    ...nameOf(args.customer),
                     phone: fullPhone(business, args.customer.phone) ?? null,
                     email: args.customer.email ?? null,
                   },
@@ -500,7 +530,7 @@ export function registerTools(server: McpServer, ctx: ToolContext) {
       {
         title: "Book an appointment",
         description:
-          "Books an appointment for the customer at a free time (see find_available_times), with the same rules as the booking page. Confirm the service, date, time and their details with the customer first. Returns the booking code: give it to the customer.",
+          "Books an appointment for the customer at a free time (see find_available_times), with the same rules as the booking page. Confirm the service, date, time and their details with the customer first. Returns the booking code and, for an online service, the video call's meeting_link: give the customer both.",
         input: z.object({
           location_id: locationId,
           service_id: id,
@@ -512,7 +542,7 @@ export function registerTools(server: McpServer, ctx: ToolContext) {
             .record(z.string(), z.string())
             .optional()
             .describe(
-              "Answers to the business's questions, by question id (see get_business_info)",
+              "Answers to the business's questions, by question id (see booking_needs.questions in get_business_info), up to 1000 characters each. They're about this appointment, not the customer, who can read them. A question's placeholder says what's expected",
             ),
         }),
       },
@@ -526,12 +556,11 @@ export function registerTools(server: McpServer, ctx: ToolContext) {
           date: args.date,
           time: args.time,
           customer: {
-            firstName: args.customer.first_name,
-            lastName: args.customer.last_name,
+            ...nameOf(args.customer),
             phone: args.customer.phone ?? null,
             email: args.customer.email ?? null,
           },
-          answers: args.answers,
+          answers: args.answers && byQuestionId(business.bookingForm.questions, args.answers),
         });
         return {
           booked: true,

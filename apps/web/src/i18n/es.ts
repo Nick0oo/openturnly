@@ -1256,6 +1256,9 @@ export const es = {
     questionsHint: "Por ejemplo: «¿Es tu primera vez?» o «¿Para quién es la cita?».",
     label: "Pregunta",
     labelPlaceholder: "Escribe la pregunta",
+    example: "Texto de ejemplo",
+    examplePlaceholder: "Texto de ejemplo: Cuéntanos tu objetivo y qué esperas de la cita",
+    exampleHint: "Se ve en gris en el campo vacío y le sirve de guía a tu agente de IA. Opcional.",
     type: "Tipo de respuesta",
     types: { text: "Texto corto", textarea: "Texto largo", select: "Opciones" },
     options: "Opciones",
@@ -2276,6 +2279,8 @@ export const es = {
     revoked: "Invitación cancelada",
   },
   booking: {
+    fullName: "Nombre y apellido",
+    lastNameMissing: "Escribe también tu apellido.",
     online: "En línea",
     place: "Lugar",
     onlinePlace: "En línea, por Google Meet",
