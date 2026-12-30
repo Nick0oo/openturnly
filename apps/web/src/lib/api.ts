@@ -4,11 +4,15 @@ import type {
   AutomationTrigger,
   BookingAnswer,
   BookingForm,
+  ColombianProvider,
   CommissionType,
+  FormDefinition,
   Gender,
   GiftCardKind,
   MoneyMethod,
   PageTheme,
+  PaymentProvider,
+  PaymentResolution,
   ProductAttributeKind,
   ProductUnit,
   SaleItemKind,
@@ -108,6 +112,10 @@ export type Business = {
   brandColor: string | null;
   pageTheme: PageTheme;
   bookingForm: BookingForm;
+  waitingListEnabled: boolean;
+  menuEnabled: boolean;
+  membershipsEnabled: boolean;
+  onlineTipsEnabled: boolean;
   /** Made-up data to try OpenTurnly with (see "Try a sample"). */
   sample: boolean;
   access: BusinessAccess;
@@ -180,6 +188,8 @@ export type TeamAccount = {
 
 /** A place the business works from, with what it offers and who works there. */
 export type Location = {
+  googleReviewUrl?: string | null;
+  surveyAlertAt?: number | null;
   id: string;
   name: string;
   address: string | null;
@@ -257,6 +267,12 @@ export type Appointment = {
   sale: { id: string; number: number } | null;
   /** Deposits left for it and not used yet. */
   depositAmount: number;
+  /** Latest WhatsApp interactive attendance confirmation, if requested. */
+  attendanceConfirmation?: {
+    status: "pending" | "confirmed" | "declined";
+    respondedAt: string | null;
+    responseTitle: string | null;
+  } | null;
   customer: {
     id: string;
     shortId: string;
@@ -283,6 +299,7 @@ export type PublicBusiness = Pick<
   | "pageTheme"
   | "bookingForm"
 > & {
+  onlineTipsEnabled?: boolean;
   /** Country of the business, for the default calling code of the phone input. */
   country: string | null;
   logoUrl: string | null;
@@ -290,6 +307,9 @@ export type PublicBusiness = Pick<
 };
 
 export type PublicCatalog = {
+  menuPublished?: boolean;
+  /** Services whose form is filled in while booking, by service id. */
+  serviceForms?: Record<string, { version: number; definition: FormDefinition }>;
   business: PublicBusiness;
   /** The booking link the page was opened through; null for the main page. */
   link: { slug: string; name: string; description: string | null } | null;
@@ -297,6 +317,8 @@ export type PublicCatalog = {
   professionals: { id: string; name: string; photoUrl: string | null; serviceIds: string[] }[];
   /** Locations taking bookings, with what each offers and who works there. */
   locations: PublicLocation[];
+  /** Who the customer can pay with online, the default one first. */
+  paymentMethods: { provider: PaymentProvider; testMode: boolean }[];
 };
 
 export type PublicLocation = {
@@ -309,6 +331,7 @@ export type PublicLocation = {
 };
 
 export type BookedAppointment = {
+  onlineTip?: number;
   id: string;
   /** Short code the customer can quote, e.g. "K7Q4XM". */
   code: string;
@@ -328,6 +351,8 @@ export type BookedAppointment = {
   meetingUrl: string | null;
   /** Online, booked from another time zone: the customer's. Null: the business's. */
   customerTimeZone: string | null;
+  /** The private link to a form still to fill in, sent with the confirmation. */
+  formToken?: string;
 };
 
 /** Another way into the business's agenda: `/<business>/<slug>`, with its own services. */
@@ -384,17 +409,32 @@ export type BookingResult = {
 export type PaymentState = {
   payment: {
     id: string;
-    status: "pending" | "paid" | "failed" | "cancelled" | "abandoned" | "refunding" | "refunded";
+    status:
+      | "pending"
+      | "paid"
+      | "failed"
+      | "cancelled"
+      | "abandoned"
+      | "refunding"
+      | "refunded"
+      | "unresolved"
+      | "resolved";
     amount: number;
     currency: string;
     expiresAt: string;
     /** To go back to paying, while it can still be paid. */
     checkoutUrl: string | null;
+    provider: PaymentProvider;
+    /** With Factus Pay, what's paid from this page: a QR image and the key to copy instead. */
+    qrImage: string | null;
+    brebKey: string | null;
+    /** The last try was turned down. */
+    declined: boolean;
   };
   appointment: BookedAppointment | null;
 };
 
-/** Settings → Payments: the business's Mercado Pago account, never its token. */
+/** Settings → Payments: the business's accounts, never their credentials. */
 export type PaymentOverview = {
   connection: {
     accountId: string;
@@ -417,6 +457,45 @@ export type PaymentOverview = {
     firstName: string | null;
     lastName: string | null;
   }[];
+  /** Wompi and Factus Pay, once connected. */
+  accounts: PaymentAccount[];
+  /** Money that couldn't keep its appointment and the business has to decide about. */
+  unresolved: UnresolvedPayment[];
+};
+
+export type PaymentAccount = {
+  provider: ColombianProvider;
+  accountId: string;
+  accountName: string | null;
+  testMode: boolean;
+  /** Whether customers can choose it. */
+  enabled: boolean;
+  updatedAt: string;
+  webhookUrl: string;
+  /** Factus Pay: the key to set in its panel next to the address. */
+  webhookKey: string | null;
+};
+
+export type UnresolvedPayment = {
+  id: string;
+  provider: PaymentProvider;
+  reference: string;
+  amount: number;
+  currency: string;
+  status: "unresolved" | "resolved";
+  /** "late": its time was gone. "mismatch": it wasn't the amount asked for. */
+  reason: "late" | "mismatch" | null;
+  paidAt: string | null;
+  resolution: PaymentResolution | null;
+  resolutionNote: string | null;
+  resolvedAt: string | null;
+  resolvedByName: string | null;
+  code: string | null;
+  startsAt: string | null;
+  firstName: string | null;
+  lastName: string | null;
+  phone: string | null;
+  email: string | null;
 };
 
 export type Sale = {
@@ -543,8 +622,71 @@ export type GiftCard = {
   customer: { id: string; firstName: string; lastName: string } | null;
 };
 
+export type MembershipState = "active" | "inactive" | "scheduled" | "expired" | "used_up";
+
+/** A customer's service session pack / membership with live balance. */
+export type Membership = {
+  id: string;
+  customerId: string;
+  serviceId: string | null;
+  serviceName: string;
+  name: string;
+  sessionsTotal: number;
+  priceAmount: number;
+  validFrom: string | null;
+  validUntil: string | null;
+  note: string | null;
+  active: boolean;
+  createdAt: string;
+  sessionsGranted: number;
+  sessionsUsed: number;
+  sessionsRemaining: number;
+  renewals: number;
+  state: MembershipState;
+  customer: {
+    id: string;
+    firstName: string;
+    lastName: string;
+    phone: string | null;
+    email: string | null;
+  };
+  service: { id: string; name: string } | null;
+};
+
+export type MembershipGrant = {
+  id: string;
+  kind: "initial" | "renewal";
+  sessions: number;
+  amount: number;
+  validUntil: string | null;
+  saleId: string | null;
+  saleNumber: number | null;
+  saleStatus: "paid" | "void" | null;
+  note: string | null;
+  createdByName: string | null;
+  createdAt: string;
+};
+
+export type MembershipRedemption = {
+  id: string;
+  sessions: number;
+  status: "active" | "void";
+  appointmentId: string | null;
+  appointmentCode: string | null;
+  appointmentStartsAt: string | null;
+  saleId: string | null;
+  saleNumber: number | null;
+  saleStatus: "paid" | "void" | null;
+  note: string | null;
+  redeemedByName: string | null;
+  voidedAt: string | null;
+  createdAt: string;
+};
+
 /** Money a customer left in advance ("abono"). */
 export type Deposit = {
+  onlineTip?: number;
+  professionalId?: string | null;
   id: string;
   amount: number;
   method: MoneyMethod;
@@ -688,6 +830,53 @@ export type WhatsappOverview = {
   active: "own" | "default" | null;
   default: { phoneNumber: string | null; displayName: string | null } | null;
   connection: WhatsappConnection | null;
+};
+
+/** Optional Kapso connection (installation-level or per-business). Secrets stay on the server. */
+export type KapsoConnection = {
+  id: string;
+  phoneNumberId: string;
+  wabaId: string | null;
+  status: "disconnected" | "connected" | "error";
+  phoneNumber: string | null;
+  displayName: string | null;
+  qualityRating: string | null;
+  lastError: string | null;
+  lastConnectedAt: string | null;
+  webhookRegisteredAt: string | null;
+  setupLinkUrl: string | null;
+  hasApiKey: boolean;
+  hasWebhookSecret: boolean;
+  webhookUrl: string;
+};
+
+export type KapsoOverview = {
+  active: "own" | null;
+  connection: KapsoConnection | null;
+};
+
+export type KapsoProviderOverview = {
+  defaultProvider: "meta" | "kapso";
+  metaActive: "own" | "default" | null;
+  kapsoActive: "own" | null;
+};
+
+export type KapsoDiscoveredNumber = {
+  phoneNumberId: string;
+  wabaId: string | null;
+  displayPhoneNumber: string | null;
+  verifiedName: string | null;
+  status: string | null;
+  qualityRating: string | null;
+};
+
+export type BusinessWhatsappOverview = {
+  provider: "inherit" | "meta" | "kapso";
+  effectiveProvider: "meta" | "kapso";
+  installDefault: "meta" | "kapso";
+  installHasMeta: boolean;
+  installHasKapso: boolean;
+  connection: KapsoConnection | null;
 };
 
 /** The install's own email account. The password never comes back. */
