@@ -30,6 +30,10 @@ aren't brought back.
   the business and the customer. Its description has the
   customer's phone and email, the service, the professional, where it is, the price, the booking
   code, the answers to the booking form's questions and a link to the agenda.
+- Owners and admins choose what that description says in **Settings → Integrations**: each
+  detail, and each question of the booking form, can be left out or given another name. It's per
+  business and the same for everyone's calendar. Upcoming events are written again without Google
+  emailing the customer.
 - New, moved and cancelled appointments are written while the change is made. When Google
   doesn't answer, the event is tried again a minute later, then with growing waits.
 - [Blocked hours](#blocked-hours) are copied like appointments, to the calendar of whoever
@@ -45,14 +49,14 @@ With `GOOGLE_CALENDAR_ACCESS=primary`, an hour someone has taken in their main G
 isn't offered with them: on the booking page, to AI agents and to the team in the agenda. It
 counts what Google shows as **Busy**; events marked **Free**, declined invitations and working
 locations don't count, and an all-day event marked busy takes the day. What's read is kept in
-memory for up to a minute, never stored, and read again when an appointment is booked. If Google
+memory for up to ten seconds, never stored, and read again when an appointment is booked. If Google
 doesn't answer, booking goes on with OpenTurnly's own agenda.
 
-Those hours also show greyed in the calendar, as **Busy** with the professional's name: owners
+Those hours also show greyed in the calendar, a few seconds after they're added in Google, as **Busy** with the professional's name: owners
 and admins see everyone's, professionals only their own. Titles, descriptions and guests aren't
 asked for, so nobody sees what they are; only the hidden mark OpenTurnly leaves on the events it
 writes, to know them. They're changed in Google, and the **Google Calendar** button hides
-them.
+them. Clicking one offers an appointment only when someone else on screen is free then.
 
 Each person can turn it off per business in **My account**: **Don't offer my busy hours**.
 
@@ -72,7 +76,9 @@ set up on the install. When an online service is booked:
    them the invitation, and again when it moves or is cancelled.
 2. The call's link is kept on the appointment: the booking page shows it with **Join the video
    call**, and so do the agenda and the phone apps.
-3. Messages use it too. `{{appointment.meeting_link}}` is the link, and
+3. Messages use it too. `{{appointment.meeting_link}}` is the link,
+   `{{appointment.meeting_id}}` only what follows `https://meet.google.com/` (for a WhatsApp
+   template button that already has that part), and
    `{{appointment.location_address}}` is the link instead of an address, so the ready-made
    WhatsApp, email and text templates say where to join without changes.
 

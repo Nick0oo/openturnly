@@ -6,6 +6,7 @@ import type {
   BookingForm,
   ColombianProvider,
   CommissionType,
+  EventDetails,
   FormDefinition,
   Gender,
   GiftCardKind,
@@ -112,6 +113,8 @@ export type Business = {
   brandColor: string | null;
   pageTheme: PageTheme;
   bookingForm: BookingForm;
+  /** What the events in people's calendars leave out or call by another name. */
+  eventDetails: EventDetails;
   waitingListEnabled: boolean;
   menuEnabled: boolean;
   membershipsEnabled: boolean;

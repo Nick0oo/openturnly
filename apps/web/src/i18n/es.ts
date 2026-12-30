@@ -309,6 +309,26 @@ export const es = {
       },
     },
   },
+  eventDetails: {
+    title: "Eventos de Google Calendar",
+    hint: "Así queda la descripción de cada cita, en los calendarios de todo el equipo. Toca un nombre para cambiarlo.",
+    choose: "Elegir campos",
+    rename: "Cambiar el nombre de {{name}}",
+    empty: "El evento queda sin descripción.",
+    guest: "En los servicios en línea, el cliente invitado también lee esta descripción.",
+    when: {
+      question: "Tu pregunta",
+      location: "Presencial",
+      meeting: "Copias del equipo",
+      price: "Si tiene precio",
+      agenda: "Solo el equipo",
+    },
+    samples: {
+      service: "Reunión virtual",
+      location: "Calle 10 # 40-20",
+      answer: "La respuesta del cliente",
+    },
+  },
   integrations: {
     title: "Conectar con IA (MCP)",
     subtitle:
@@ -539,6 +559,7 @@ export const es = {
         previous_time: "Hora anterior",
         survey_link: "Enlace de la encuesta",
         meeting_link: "Enlace de la videollamada",
+        meeting_id: "ID de la videollamada",
         booking_link: "Enlace de reserva usado",
       },
       customer: {
@@ -973,7 +994,7 @@ export const es = {
     settings: {
       tabs: {
         title: "Todo sobre tu negocio",
-        body: "General: datos, región y usuarios. Página de reservas: imágenes, colores y el formulario. Integraciones (MCP): asistentes de IA. Flujos: avisos automáticos a tus clientes y a otros sistemas.",
+        body: "General: datos, región y usuarios. Página de reservas: imágenes, colores y el formulario. Integraciones: asistentes de IA. Flujos: avisos automáticos a tus clientes y a otros sistemas.",
       },
     },
   },
@@ -1087,6 +1108,7 @@ export const es = {
     bookedThrough: "Enlace",
   },
   calendarSync: {
+    eventDetails: "Elegir qué dicen los eventos",
     title: "Google Calendar",
     description: {
       separate:
@@ -1168,7 +1190,7 @@ export const es = {
     tabs: {
       forms: "Formularios",
       automations: "Flujos",
-      integrations: "Integraciones (MCP)",
+      integrations: "Integraciones",
       general: "General",
       page: "Página de reservas",
       payments: "Pagos",
@@ -1300,7 +1322,7 @@ export const es = {
       toggle: "Google Calendar",
       toggleHint:
         "Muestra u oculta las horas ocupadas por los eventos de Google Calendar de tu equipo",
-      note: "Tiene algo a esta hora en su Google Calendar. Se cambia allá.",
+      note: "Tiene algo a esta hora en su Google Calendar y no se le puede agendar. Se cambia allá.",
     },
     block: {
       action: "Bloquear horario",

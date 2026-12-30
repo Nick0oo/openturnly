@@ -1,9 +1,14 @@
 import { createHash } from "node:crypto";
 import {
   addDays,
+  clip,
+  EVENT_DETAIL_LABELS,
+  EVENT_DETAILS,
+  type EventDetail,
   formatPhone,
   formatPrice,
   type Interval,
+  questionDetail,
   zonedTimeToInstant,
 } from "@openturnly/core";
 import { and, asc, eq, gt, inArray, isNotNull, isNull, lte, ne } from "drizzle-orm";
@@ -38,12 +43,14 @@ import {
   createGoogleCalendarApi,
   type GoogleBusyEvent,
   GoogleError,
+  type GoogleEvent,
   type GoogleEventInput,
   type GoogleKeptCopy,
   type GrantedTokens,
   PRIMARY_CALENDAR,
   refreshAccessToken,
   revokeToken,
+  type SendUpdates,
 } from "./google-calendar.ts";
 import { decryptSecret, encryptSecret } from "./secrets.ts";
 
@@ -66,6 +73,9 @@ import { decryptSecret, encryptSecret } from "./secrets.ts";
  * backoff. Nothing here outlives the request that started it.
  */
 
+/** Characters an event's description can have: Google takes 8,192. */
+const MAX_DESCRIPTION = 8_000;
+
 /** Appointments that keep their copy: the ones that happened or will. */
 const SHOWN_STATUSES: Appointment["status"][] = ["confirmed", "no_show"];
 /** When a copy Google refused is tried again, by attempt; after the last one it's left. */
@@ -78,8 +88,10 @@ const INLINE_BACKFILL = 10;
 const BACKFILL_PAST_MS = 24 * 60 * 60_000;
 /** Copies written or removed at once when a whole calendar changes. */
 const PARALLEL = 5;
+/** Ids tried for an event whose own was used by one since deleted, before Google picks one. */
+const EVENT_ID_TURNS = 5;
 /** Busy times are read again after this long; a booking always reads them again. */
-const BUSY_TTL_MS = 60_000;
+const BUSY_TTL_MS = 10_000;
 /** How old they can be to stand in when Google doesn't answer. */
 const BUSY_STALE_MS = 15 * 60_000;
 /** People and periods whose busy times are kept in memory at once. */
@@ -89,36 +101,8 @@ const DAY_MS = 24 * 60 * 60_000;
 const TOKEN_MARGIN_MS = 2 * 60_000;
 
 const TEXT = {
-  es: {
-    customer: "Cliente",
-    phone: "Teléfono",
-    email: "Correo",
-    service: "Servicio",
-    professional: "Profesional",
-    location: "Lugar",
-    meeting: "Videollamada",
-    meetingPending: "Videollamada: el enlace llega en un momento",
-    price: "Precio",
-    code: "Código de reserva",
-    agenda: "Agenda",
-    business: "Negocio",
-    blocked: "Bloqueado",
-  },
-  en: {
-    customer: "Customer",
-    phone: "Phone",
-    email: "Email",
-    service: "Service",
-    professional: "Professional",
-    location: "Location",
-    meeting: "Video call",
-    meetingPending: "Video call: the link is on its way",
-    price: "Price",
-    code: "Booking code",
-    agenda: "Agenda",
-    business: "Business",
-    blocked: "Blocked",
-  },
+  es: { meetingPending: "el enlace llega en un momento", blocked: "Bloqueado" },
+  en: { meetingPending: "the link is on its way", blocked: "Blocked" },
 } as const;
 
 /** How a person whose calendar is connected works in the business. */
@@ -357,7 +341,7 @@ export function createCalendarSync({ db, config }: { db: Db; config: Config }) {
     hosted: boolean,
   ): GoogleEventInput => {
     const { appointment, business, customer, location } = context;
-    const text = TEXT[business.locale === "en" ? "en" : "es"];
+    const locale = business.locale === "en" ? "en" : "es";
     const name = `${customer.firstName} ${customer.lastName}`.trim();
     const someoneElses =
       appointment.resourceName && appointment.resourceId !== watcher.resourceId
@@ -370,36 +354,49 @@ export function createCalendarSync({ db, config }: { db: Db; config: Config }) {
       .filter(Boolean)
       .join(", ");
     const online = appointment.mode === "online";
-    // The call's own copy shows the call itself; the others carry its link.
-    const where = online
-      ? hosting
-        ? null
-        : appointment.meetingUrl
-          ? `${text.meeting}: ${appointment.meetingUrl}`
-          : hosted
-            ? text.meetingPending
-            : null
-      : place
-        ? `${text.location}: ${place}`
-        : null;
-    const lines = [
+    const { hidden, labels } = business.eventDetails;
+    const details: Record<EventDetail, string | null | undefined> = {
       // In the main calendar, nothing else says which business it's from.
-      watcher.connection.access === "primary" ? `${text.business}: ${business.name}` : null,
-      `${text.customer}: ${name}`,
-      customer.phone ? `${text.phone}: ${formatPhone(customer.phone)}` : null,
-      customer.email ? `${text.email}: ${customer.email}` : null,
-      `${text.service}: ${appointment.serviceName}`,
-      appointment.resourceName ? `${text.professional}: ${appointment.resourceName}` : null,
-      where,
+      business: watcher.connection.access === "primary" ? business.name : null,
+      customer: name,
+      phone: customer.phone && formatPhone(customer.phone),
+      email: customer.email,
+      service: appointment.serviceName,
+      professional: appointment.resourceName,
+      location: online ? null : place,
+      // The call's own copy shows the call itself; the others carry its link.
+      meeting:
+        online && !hosting
+          ? (appointment.meetingUrl ?? (hosted ? TEXT[locale].meetingPending : null))
+          : null,
       // Nothing about money on a free service.
-      appointment.priceAmount
-        ? `${text.price}: ${formatPrice(appointment.priceAmount - appointment.discountAmount, business.currency)}`
+      price: appointment.priceAmount
+        ? formatPrice(appointment.priceAmount - appointment.discountAmount, business.currency)
         : null,
-      `${text.code}: ${appointment.code}`,
-      ...appointment.answers.map((answer) => `${answer.label}: ${answer.value}`),
+      code: appointment.code,
       // The customer sees what the copy they're invited to says: nothing of the admin's.
-      hosting ? null : `${text.agenda}: ${config.appUrl}/admin/${business.shortId}`,
-    ];
+      agenda: hosting ? null : `${config.appUrl}/admin/${business.shortId}`,
+    };
+    const line = (key: string, label: string, value: string | null | undefined) =>
+      value && !hidden.includes(key) ? `${labels[key] ?? label}: ${value}` : null;
+    const detail = (key: EventDetail) => line(key, EVENT_DETAIL_LABELS[locale][key], details[key]);
+    const describe = (room: number) =>
+      [
+        ...EVENT_DETAILS.filter((key) => key !== "agenda").map(detail),
+        ...appointment.answers.map(({ id, label, value }) =>
+          line(questionDetail(id), label, clip(value, room)),
+        ),
+        detail("agenda"),
+      ]
+        .filter(Boolean)
+        .join("\n");
+    // Google refuses longer ones: long answers share what the rest leaves. They're whole in
+    // the appointment.
+    let description = describe(Number.POSITIVE_INFINITY);
+    if (description.length > MAX_DESCRIPTION) {
+      const rest = describe(1).length;
+      description = describe(Math.floor((MAX_DESCRIPTION - rest) / appointment.answers.length));
+    }
     // A main calendar mixes businesses, and the customer invited knows it by its name; the
     // calendar of one business already says which it is.
     const title =
@@ -409,7 +406,7 @@ export function createCalendarSync({ db, config }: { db: Db; config: Config }) {
     return {
       // Booked through a booking link: its name leads, so the agenda shows where it came from.
       summary: `${appointment.bookingLinkName ? `${appointment.bookingLinkName}: ` : ""}${title}${someoneElses}`,
-      description: lines.filter(Boolean).join("\n"),
+      description,
       location: online ? (hosting ? "" : (appointment.meetingUrl ?? "")) : place,
       start: { dateTime: appointment.startsAt.toISOString(), timeZone: business.timezone },
       end: { dateTime: appointment.endsAt.toISOString(), timeZone: business.timezone },
@@ -427,6 +424,51 @@ export function createCalendarSync({ db, config }: { db: Db; config: Config }) {
     a !== null && a.split("|").slice(0, 2).join("|") === b.split("|").slice(0, 2).join("|");
 
   // --- Writing one copy ------------------------------------------------------------------
+
+  const working = new Map<string, Promise<void>>();
+
+  /** One at a time per appointment or block: a change waits for the sweep to finish with it. */
+  const oneAtATime = async (id: string, work: () => Promise<void>) => {
+    const turn = (working.get(id) ?? Promise.resolve()).catch(() => {}).then(work);
+    working.set(id, turn);
+    try {
+      await turn;
+    } finally {
+      if (working.get(id) === turn) working.delete(id);
+    }
+  };
+
+  /** A copy's id in Google, always the same one: characters 0-9 and a-v are the ones it takes. */
+  const eventIdOf = (copyId: string, turn: number) =>
+    createHash("sha256").update(`${copyId}:${turn}`).digest("hex");
+
+  /**
+   * Writes a copy's event only once, even when another server is at it too or Google took it
+   * before but its answer never came: then `found` says it was already there, as it is.
+   */
+  const insertOnce = async (
+    token: string,
+    calendarId: string,
+    copyId: string,
+    event: GoogleEventInput,
+    options: { meeting: boolean; sendUpdates: SendUpdates },
+  ): Promise<{ event: GoogleEvent; found: boolean }> => {
+    for (let turn = 0; turn < EVENT_ID_TURNS; turn++) {
+      const id = eventIdOf(copyId, turn);
+      try {
+        return {
+          event: await api.insertEvent(token, calendarId, { ...event, id }, options),
+          found: false,
+        };
+      } catch (error) {
+        if (!(error instanceof GoogleError && error.status === 409)) throw error;
+      }
+      const current = await api.getEvent(token, calendarId, id);
+      if (current.status !== "cancelled") return { event: current, found: true };
+      // Deleted in Google: its id can't be used again.
+    }
+    return { event: await api.insertEvent(token, calendarId, event, options), found: false };
+  };
 
   const loadContext = async (appointmentId: string): Promise<Context | null> => {
     const [row] = await db
@@ -518,7 +560,7 @@ export function createCalendarSync({ db, config }: { db: Db; config: Config }) {
       await settle(row, {});
       return;
     }
-    let result: { id: string; hangoutLink?: string } | null = null;
+    let result: GoogleEvent | null = null;
     if (row.externalEventId) {
       try {
         result = await api.patchEvent(token, calendarId, row.externalEventId, event, {
@@ -533,12 +575,13 @@ export function createCalendarSync({ db, config }: { db: Db; config: Config }) {
     }
     if (!result) {
       const insert = () =>
-        api.insertEvent(token, calendarId, event, {
+        insertOnce(token, calendarId, row.id, event, {
           meeting,
           sendUpdates: withGuest ? "all" : "none",
         });
+      let written: Awaited<ReturnType<typeof insert>>;
       try {
-        result = await insert();
+        written = await insert();
       } catch (error) {
         // The main calendar can't be gone, and there's no making another one.
         if (!(error instanceof GoogleError && error.gone) || calendarId === PRIMARY_CALENDAR) {
@@ -546,7 +589,25 @@ export function createCalendarSync({ db, config }: { db: Db; config: Config }) {
         }
         await forgetCalendar(watcher.target);
         calendarId = await ensureCalendar(watcher, context.business, token);
-        result = await insert();
+        written = await insert();
+      }
+      result = written.event;
+      if (written.found) {
+        forgetBusy(watcher.connection.id);
+        await keepLink(context, hosting, result);
+        // What it says may be older or newer than what's here: the next sweep, with everything
+        // read again, brings it up to date. The customer hears about it only if its time changed.
+        const { start, end } = result;
+        await settle(row, {
+          externalEventId: result.id,
+          syncedHash:
+            start?.dateTime && end?.dateTime
+              ? `${new Date(start.dateTime).toISOString()}|${new Date(end.dateTime).toISOString()}|`
+              : null,
+          withGuest: Boolean(result.attendees?.length),
+          dueAt: new Date(),
+        });
+        return;
       }
     }
 
@@ -581,7 +642,10 @@ export function createCalendarSync({ db, config }: { db: Db; config: Config }) {
   };
 
   /** Brings every pending copy of one appointment up to date, the call's copy first. */
-  const syncAppointment = async (appointmentId: string, onlyDue: boolean, now = Date.now()) => {
+  const syncAppointment = (appointmentId: string, onlyDue: boolean, now = Date.now()) =>
+    oneAtATime(appointmentId, () => syncCopies(appointmentId, onlyDue, now));
+
+  const syncCopies = async (appointmentId: string, onlyDue: boolean, now: number) => {
     const context = await loadContext(appointmentId);
     if (!context) return;
     const rows = await db
@@ -672,12 +736,12 @@ export function createCalendarSync({ db, config }: { db: Db; config: Config }) {
         extendedProperties: copyMark(business.id, block.id),
       };
       const insert = async () =>
-        api.insertEvent(token, await ensureCalendar(watcher, business, token), event, {
+        insertOnce(token, await ensureCalendar(watcher, business, token), row.id, event, {
           meeting: false,
           sendUpdates: "none",
         });
       try {
-        externalEventId = (await insert()).id;
+        externalEventId = (await insert()).event.id;
       } catch (error) {
         if (
           !(error instanceof GoogleError && error.gone) ||
@@ -686,7 +750,7 @@ export function createCalendarSync({ db, config }: { db: Db; config: Config }) {
           throw error;
         }
         await forgetCalendar(watcher.target);
-        externalEventId = (await insert()).id;
+        externalEventId = (await insert()).event.id;
       }
     }
     await db
@@ -710,7 +774,10 @@ export function createCalendarSync({ db, config }: { db: Db; config: Config }) {
   };
 
   /** Writes or removes a block's copies that are due, and forgets a removed block without any. */
-  const syncBlock = async (blockId: string, now = Date.now()) => {
+  const syncBlock = (blockId: string, now = Date.now()) =>
+    oneAtATime(blockId, () => syncBlockCopies(blockId, now));
+
+  const syncBlockCopies = async (blockId: string, now: number) => {
     const context = await loadBlock(blockId);
     if (!context) return;
     const rows = await db
@@ -1209,7 +1276,8 @@ export function createCalendarSync({ db, config }: { db: Db; config: Config }) {
     async appointmentChanged(appointmentId: string): Promise<{ meetingUrl: string | null }> {
       if (google) {
         try {
-          if (await plan(appointmentId)) await syncAppointment(appointmentId, true);
+          // All of them, due or not: the sweep may have just written them as they were before.
+          if (await plan(appointmentId)) await syncAppointment(appointmentId, false);
         } catch (error) {
           console.error("calendar: could not sync an appointment", appointmentId, error);
         }
@@ -1339,6 +1407,49 @@ export function createCalendarSync({ db, config }: { db: Db; config: Config }) {
           console.error("calendar: could not rename a calendar", watcher.target.id, error);
         }
       }
+    },
+
+    /** Whether the business's appointments go to anyone's calendar, and to a main one. */
+    async usedBy(businessId: string) {
+      const watchers = google ? await watchersOf(businessId) : [];
+      const connected = watchers.filter(
+        ({ connection, role }) => connection.status === "connected" && role !== null,
+      );
+      return {
+        connected: connected.length > 0,
+        main: connected.some(({ connection }) => connection.access === "primary"),
+      };
+    },
+
+    /**
+     * The business changed what its events say: the ones to come are written again, the first
+     * right away and the rest in `sweep()`. Nobody invited hears about it from Google.
+     */
+    async detailsChanged(businessId: string) {
+      if (!google) return;
+      const upcoming = await db
+        .select({ id: appointments.id })
+        .from(appointments)
+        .where(and(eq(appointments.businessId, businessId), gt(appointments.endsAt, new Date())))
+        .orderBy(asc(appointments.startsAt));
+      if (upcoming.length === 0) return;
+      const due = await db
+        .update(calendarEvents)
+        .set({ dueAt: new Date(), attempts: 0 })
+        .where(
+          inArray(
+            calendarEvents.appointmentId,
+            upcoming.map(({ id }) => id),
+          ),
+        )
+        .returning({ appointmentId: calendarEvents.appointmentId });
+      const copied = new Set(due.map(({ appointmentId }) => appointmentId));
+      const first = upcoming.filter(({ id }) => copied.has(id)).slice(0, INLINE_BACKFILL);
+      await inBatches(first, ({ id }) =>
+        syncAppointment(id, true).catch((error) =>
+          console.error("calendar: could not rewrite an event", id, error),
+        ),
+      );
     },
 
     /**

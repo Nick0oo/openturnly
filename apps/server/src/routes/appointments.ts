@@ -1,4 +1,5 @@
 import {
+  answersSchema,
   instantToZoned,
   isDateString,
   isTimeString,
@@ -268,6 +269,12 @@ export function appointmentRoutes({
         const business = c.get("business");
         const access = c.get("access");
         const input = await parseBody(c, staffBookingSchema);
+        const { answers } = validateWith(
+          z.object({
+            answers: answersSchema(business.bookingForm.questions, { byBusiness: true }),
+          }),
+          { answers: input.answers },
+        );
         const resourceId = bookedFor(access, input.resourceId);
         const location = await resolveLocation(db, business.id, input.locationId, {
           forBooking: true,
@@ -388,6 +395,7 @@ export function appointmentRoutes({
               priceAmount: service.priceAmount,
               mode: service.mode,
               customerTimeZone: zoneToKeep(business, service, input.customerTimeZone),
+              answers,
               bufferBeforeMin: service.bufferBeforeMin,
               bufferAfterMin: service.bufferAfterMin,
               // Booked by an AI agent with the business's admin key, or by its people.

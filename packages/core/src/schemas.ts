@@ -328,6 +328,70 @@ export const DEFAULT_BOOKING_FORM: BookingForm = {
   questions: [],
 };
 
+/** What the event of an appointment says in people's connected calendars, in this order. */
+export const EVENT_DETAILS = [
+  "business",
+  "customer",
+  "phone",
+  "email",
+  "service",
+  "professional",
+  "location",
+  "meeting",
+  "price",
+  "code",
+  "agenda",
+] as const;
+export type EventDetail = (typeof EVENT_DETAILS)[number];
+/** The answers to the booking form's questions follow, each under its own key. */
+export const questionDetail = (questionId: string) => `question:${questionId}`;
+
+/** The name each detail goes by unless the business gives it another. */
+export const EVENT_DETAIL_LABELS: Record<"es" | "en", Record<EventDetail, string>> = {
+  es: {
+    business: "Negocio",
+    customer: "Cliente",
+    phone: "Teléfono",
+    email: "Correo",
+    service: "Servicio",
+    professional: "Profesional",
+    location: "Lugar",
+    meeting: "Videollamada",
+    price: "Precio",
+    code: "Código de reserva",
+    agenda: "Agenda",
+  },
+  en: {
+    business: "Business",
+    customer: "Customer",
+    phone: "Phone",
+    email: "Email",
+    service: "Service",
+    professional: "Professional",
+    location: "Location",
+    meeting: "Video call",
+    price: "Price",
+    code: "Booking code",
+    agenda: "Agenda",
+  },
+};
+
+const eventDetailKey = z.union([
+  z.enum(EVENT_DETAILS),
+  z.string().regex(/^question:[a-z0-9-]{1,40}$/),
+]);
+
+/**
+ * What a business changes of its events' description: the details left out and the ones with
+ * another name. Everything else shows as usual, so a new question is there from the start.
+ */
+export const eventDetailsSchema = z.object({
+  hidden: z.array(eventDetailKey).max(60),
+  labels: z.record(eventDetailKey, z.string().trim().min(1).max(80)),
+});
+export type EventDetails = z.infer<typeof eventDetailsSchema>;
+export const DEFAULT_EVENT_DETAILS: EventDetails = { hidden: [], labels: {} };
+
 export const businessUpdateSchema = businessCreateSchema.partial().extend({
   description: optionalText(1000),
   phone: optionalText(40),
@@ -366,6 +430,7 @@ export const businessUpdateSchema = businessCreateSchema.partial().extend({
   brandColor: hexColor.nullable().optional(),
   pageTheme: z.enum(PAGE_THEMES).optional(),
   bookingForm: bookingFormSchema.optional(),
+  eventDetails: eventDetailsSchema.optional(),
   waitingListEnabled: z.boolean().optional(),
   menuEnabled: z.boolean().optional(),
   membershipsEnabled: z.boolean().optional(),
@@ -687,6 +752,8 @@ export const staffBookingSchema = z
     customer: customerFields.omit({ notes: true }).superRefine(requireContact).optional(),
     /** Where the customer is, for online services. */
     customerTimeZone,
+    /** By question id; checked against the business's form with `answersSchema`. */
+    answers: z.record(z.string(), z.string()).nullish(),
   })
   .refine((booking) => booking.customerId || booking.customer, {
     message: "required",
@@ -713,6 +780,16 @@ export const waitingEntrySchema = z
 
 /** An answer, kept with the appointment together with the question as it was asked. */
 export type BookingAnswer = { id: string; label: string; value: string };
+/** Characters an answer can have. */
+export const MAX_ANSWER = 5000;
+
+/** Text cut to `max` characters, with an ellipsis when something was left out. */
+export function clip(text: string, max: number) {
+  if (text.length <= max) return text;
+  // Never half an emoji: databases refuse it.
+  const kept = text.slice(0, Math.max(0, max - 1)).replace(/[\uD800-\uDBFF]$/, "");
+  return `${kept.trimEnd()}…`;
+}
 
 function contactField(
   rule: FieldRule,
@@ -744,6 +821,35 @@ function askedField<T>(rule: FieldRule | undefined, field: z.ZodType<T | null | 
 }
 
 /**
+ * Answers to the form's questions by id, as they're kept with the appointment. The business
+ * itself can leave any of them empty: it doesn't always know the answer when it books.
+ */
+export function answersSchema(
+  questions: z.input<typeof bookingFormSchema>["questions"],
+  { byBusiness = false }: { byBusiness?: boolean } = {},
+) {
+  return z
+    .record(z.string(), z.string().max(MAX_ANSWER))
+    .nullish()
+    .transform((raw, ctx) => {
+      const answers: BookingAnswer[] = [];
+      for (const question of questions) {
+        const value = (raw?.[question.id] ?? "").trim();
+        if (!value) {
+          if (question.required && !byBusiness) {
+            ctx.addIssue({ code: "custom", message: "required", path: [question.id] });
+          }
+        } else if (question.type === "select" && !(question.options ?? []).includes(value)) {
+          ctx.addIssue({ code: "custom", message: "invalid_value", path: [question.id] });
+        } else {
+          answers.push({ id: question.id, label: question.label, value });
+        }
+      }
+      return answers;
+    });
+}
+
+/**
  * The customer details and answers a booking needs, following the business's form. Used
  * by the booking page and the server, so both apply the same rules.
  */
@@ -763,25 +869,7 @@ export function bookingDetailsSchema(
       document: askedField(form.document, optionalDocument),
       gender: askedField(form.gender, optionalGender),
     }),
-    answers: z
-      .record(z.string(), z.string().max(1000))
-      .nullish()
-      .transform((raw, ctx) => {
-        const answers: BookingAnswer[] = [];
-        for (const question of form.questions) {
-          const value = (raw?.[question.id] ?? "").trim();
-          if (!value) {
-            if (question.required) {
-              ctx.addIssue({ code: "custom", message: "required", path: [question.id] });
-            }
-          } else if (question.type === "select" && !(question.options ?? []).includes(value)) {
-            ctx.addIssue({ code: "custom", message: "invalid_value", path: [question.id] });
-          } else {
-            answers.push({ id: question.id, label: question.label, value });
-          }
-        }
-        return answers;
-      }),
+    answers: answersSchema(form.questions),
   });
 }
 export type BookingDetails = z.output<ReturnType<typeof bookingDetailsSchema>>;
@@ -948,6 +1036,7 @@ export const AUTOMATION_FIELDS = {
     "appointment.previous_time",
     "appointment.survey_link",
     "appointment.meeting_link",
+    "appointment.meeting_id",
     "appointment.booking_link",
   ],
   customer: [

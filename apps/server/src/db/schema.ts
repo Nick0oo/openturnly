@@ -9,6 +9,8 @@ import {
   COLOMBIAN_PROVIDERS,
   COMMISSION_TYPES,
   DEFAULT_BOOKING_FORM,
+  DEFAULT_EVENT_DETAILS,
+  type EventDetails,
   FORM_TIMINGS,
   type FormAnswers,
   type FormDefinition,
@@ -197,6 +199,11 @@ export const businesses = pgTable("businesses", {
   pageTheme: text("page_theme", { enum: PAGE_THEMES }).notNull().default("soft"),
   /** Which customer details the booking page asks for, plus the business's own questions. */
   bookingForm: jsonb("booking_form").$type<BookingForm>().notNull().default(DEFAULT_BOOKING_FORM),
+  /** What the events in people's connected calendars leave out or call by another name. */
+  eventDetails: jsonb("event_details")
+    .$type<EventDetails>()
+    .notNull()
+    .default(DEFAULT_EVENT_DETAILS),
   /** Filled with made-up services, team, customers and appointments to try OpenTurnly. */
   sample: boolean("sample").notNull().default(false),
   /** A flow's survey link asks customers to rate their appointment (see lib/surveys.ts). */

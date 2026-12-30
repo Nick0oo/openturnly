@@ -5,6 +5,7 @@ import { addDays, todayIn, weekdayOf } from "@openturnly/core";
 import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it } from "vitest";
 import { appointments, automationDeliveries } from "../src/db/schema.ts";
+import { createCalendarSync } from "../src/lib/calendar-sync.ts";
 import {
   createBusiness,
   createTestApp,
@@ -41,6 +42,8 @@ type FakeEvent = {
 async function fakeGoogle() {
   const calendars = new Map<string, { summary: string; timeZone: string }>();
   const events = new Map<string, FakeEvent>();
+  /** Ids of deleted events: Google never takes them again. */
+  const deleted = new Set<string>();
   const log: { method: string; path: string; sendUpdates: string | null }[] = [];
   const state = {
     accounts: { "code-owner": "owner@gmail.com", "code-juan": "juan@gmail.com" } as Record<
@@ -54,6 +57,10 @@ async function fakeGoogle() {
     expiresIn: 3600,
     revoked: false,
     failEvents: false,
+    /** Takes the next new event, but its answer gets lost. */
+    loseAnswer: false,
+    /** New events wait for this. */
+    hold: null as Promise<void> | null,
     revokedTokens: [] as string[],
   };
   let counter = 0;
@@ -62,7 +69,7 @@ async function fakeGoogle() {
     req.on("data", (chunk) => {
       body += chunk;
     });
-    req.on("end", () => {
+    req.on("end", async () => {
       const url = new URL(req.url ?? "", "http://google.test");
       const path = url.pathname;
       const reply = (status: number, value?: unknown) => {
@@ -156,7 +163,11 @@ async function fakeGoogle() {
           });
         }
         if (!eventId && req.method === "POST") {
-          const id = `evt-${++counter}`;
+          if (state.hold) await state.hold;
+          const id = json.id ?? `evt-${++counter}`;
+          if (events.has(id) || deleted.has(id)) {
+            return reply(409, { error: { errors: [{ reason: "duplicate" }] } });
+          }
           const event: FakeEvent = {
             ...json,
             id,
@@ -165,13 +176,21 @@ async function fakeGoogle() {
           };
           delete (event as Record<string, unknown>).conferenceData;
           events.set(id, event);
+          if (state.loseAnswer) {
+            state.loseAnswer = false;
+            return reply(503, { error: { message: "backend error" } });
+          }
           return reply(200, event);
         }
         const event = eventId ? events.get(eventId) : undefined;
+        if (eventId && deleted.has(eventId) && req.method === "GET") {
+          return reply(200, { id: eventId, status: "cancelled" });
+        }
         if (!event) return reply(404, { error: { errors: [{ reason: "notFound" }] } });
         if (req.method === "GET") return reply(200, event);
         if (req.method === "DELETE") {
           events.delete(event.id);
+          deleted.add(event.id);
           return reply(204);
         }
         const { conferenceData: _ignored, ...fields } = json;
@@ -186,7 +205,7 @@ async function fakeGoogle() {
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   servers.push(server);
   const { port } = server.address() as AddressInfo;
-  return { url: `http://127.0.0.1:${port}`, calendars, events, log, state };
+  return { url: `http://127.0.0.1:${port}`, calendars, events, deleted, log, state };
 }
 
 function nextSaturday(): string {
@@ -459,6 +478,61 @@ describe("keeping the copies up to date", () => {
     expect(google.events.size).toBe(1);
   });
 
+  it("never writes one twice: the answer was lost, or two are at it", async () => {
+    const { app, owner, google, service, book } = await shop();
+    await connect(owner, "code-owner");
+    // Google keeps the event, but the booking never hears so.
+    google.state.loseAnswer = true;
+    const first = await book(service.id, "09:00");
+    expect(first.status).toBe(201);
+    expect(google.events.size).toBe(1);
+    await app.app.automations.sweep(Date.now() + 2 * 60_000);
+    expect(google.events.size).toBe(1);
+
+    // The sweep, and another server with its own memory, while a booking is being written.
+    let release = () => {};
+    google.state.hold = new Promise((resolve) => {
+      release = resolve;
+    });
+    const booking = book(service.id, "11:00");
+    const inserts = () =>
+      google.log.filter((entry) => entry.method === "POST" && entry.path.endsWith("/events"));
+    const before = inserts().length;
+    await expect.poll(() => inserts().length).toBe(before + 1);
+    const elsewhere = createCalendarSync({ db: app.db, config: app.config });
+    const others = [app.app.automations.sweep(Date.now()), elsewhere.sweep(Date.now())];
+    await expect.poll(() => inserts().length).toBe(before + 2);
+    release();
+    await Promise.all([booking, ...others]);
+    google.state.hold = null;
+    expect((await booking).status).toBe(201);
+    expect(google.events.size).toBe(2);
+
+    // Settled: whatever was left to put right is, and then there's nothing else to write.
+    await app.app.automations.sweep(Date.now() + 1000);
+    const written = google.log.length;
+    await app.app.automations.sweep(Date.now() + 2000);
+    expect(google.log.length).toBe(written);
+    expect(google.events.size).toBe(2);
+  });
+
+  it("writes one again after it was deleted in Google", async () => {
+    const { owner, google, base, service, date, book } = await shop();
+    await connect(owner, "code-owner");
+    const booked = (await book(service.id, "09:00")).body.appointment;
+    const [event] = [...google.events.keys()];
+    google.events.delete(event ?? "");
+    google.deleted.add(event ?? "");
+    await owner.patch(`${base}/appointments/${booked.id}`, {
+      serviceId: service.id,
+      resourceId: null,
+      date,
+      time: "11:00",
+    });
+    expect(google.events.size).toBe(1);
+    expect([...google.events.keys()]).not.toContain(event);
+  });
+
   it("notices when the person took the access back", async () => {
     const { owner, google, service, book } = await shop();
     google.state.expiresIn = 0;
@@ -656,6 +730,131 @@ async function mainCalendarShop(access: "separate" | "primary" = "primary") {
 }
 
 describe("the main calendar", () => {
+  it("says what the business chose, with its names, in the events to come too", async () => {
+    const { app, owner, google, base, date, online, pablo } = await mainCalendarShop();
+    expect((await owner.get(`${base}/calendars`)).body).toEqual({ connected: false, main: false });
+    await connect(owner, "code-owner");
+    expect((await owner.get(`${base}/calendars`)).body).toEqual({ connected: true, main: true });
+    await owner.patch(base, {
+      bookingForm: {
+        phone: "required",
+        email: "optional",
+        questions: [
+          { id: "q-context", label: "Contexto", type: "textarea", required: false, options: [] },
+          { id: "q-size", label: "Empleados", type: "text", required: false, options: [] },
+        ],
+      },
+    });
+    const booked = await app.client().post("/api/public/businesses/fte-barber/bookings", {
+      serviceId: online.id,
+      resourceId: pablo.id,
+      date,
+      time: "09:00",
+      customer: {
+        firstName: "Ana",
+        lastName: "Pérez",
+        phone: "+57 300 123 4567",
+        email: "ana@example.com",
+      },
+      answers: { "q-context": "Quiere un agente", "q-size": "12" },
+    });
+    expect(booked.status).toBe(201);
+    const { code } = booked.body.appointment;
+    const [event] = [...google.events.values()];
+    // Without choosing anything, everything goes, in this order.
+    expect(event?.description.split("\n")).toEqual([
+      "Negocio: FTE Barber Studio",
+      "Cliente: Ana Pérez",
+      "Teléfono: +57 300 1234567",
+      "Correo: ana@example.com",
+      `Servicio: ${online.name}`,
+      "Profesional: Pablo",
+      `Código de reserva: ${code}`,
+      "Contexto: Quiere un agente",
+      "Empleados: 12",
+    ]);
+
+    google.log.length = 0;
+    const saved = await owner.patch(base, {
+      eventDetails: {
+        hidden: ["business", "phone", "email", "professional", "question:q-size"],
+        labels: { code: "Reserva", "question:q-context": "Resumen" },
+      },
+    });
+    expect(saved.status).toBe(200);
+    expect(event?.description.split("\n")).toEqual([
+      "Cliente: Ana Pérez",
+      `Servicio: ${online.name}`,
+      `Reserva: ${code}`,
+      "Resumen: Quiere un agente",
+    ]);
+    // The customer isn't emailed about it.
+    const writes = google.log.filter(({ method }) => method === "PATCH");
+    expect(writes.map(({ sendUpdates }) => sendUpdates)).toEqual(["none"]);
+
+    // Saving something else leaves the events alone.
+    google.log.length = 0;
+    await owner.patch(base, { description: "Otra" });
+    expect(google.log).toEqual([]);
+    // What an AI agent answers goes the same way.
+    const { token } = (await owner.post(`${base}/api-keys`, { name: "WhatsApp", kind: "agent" }))
+      .body;
+    const agent = new Client({ name: "test-agent", version: "1.0.0" });
+    await agent.connect(
+      new StreamableHTTPClientTransport(new URL("http://localhost:3000/fte-barber/mcp"), {
+        fetch: (url, init) => Promise.resolve(app.app.request(String(url), init)),
+        requestInit: { headers: { authorization: `Bearer ${token}` } },
+      }),
+    );
+    await agent.callTool({
+      name: "book_appointment",
+      arguments: {
+        service_id: online.id,
+        professional_id: pablo.id,
+        date,
+        time: "11:00",
+        customer: { first_name: "Leo", last_name: "Ruiz", phone: "+57 300 765 4321" },
+        answers: { Contexto: "Tiene dos sedes" },
+      },
+    });
+    const { description } = [...google.events.values()][1] ?? {};
+    expect(description).toContain("Resumen: Tiene dos sedes");
+    expect(description).not.toContain("Teléfono");
+
+    // However much it writes, the customer gets the appointment and Google the event.
+    const long = await agent.callTool({
+      name: "book_appointment",
+      arguments: {
+        service_id: online.id,
+        professional_id: pablo.id,
+        date,
+        time: "12:00",
+        customer: { first_name: "Eva", last_name: "Mora", phone: "+57 300 765 4322" },
+        answers: { "q-context": `${"a".repeat(4_998)}😀 y más`, "q-size": "b".repeat(6_000) },
+      },
+    });
+    expect(long.isError).toBeFalsy();
+    const from = new Date().toISOString();
+    const to = new Date(Date.now() + 20 * 86_400_000).toISOString();
+    const agenda = (await owner.get(`${base}/appointments?from=${from}&to=${to}`)).body;
+    expect(agenda.appointments.at(-1).answers.map((a: { value: string }) => a.value)).toEqual([
+      `${"a".repeat(4_998)}…`,
+      `${"b".repeat(4_999)}…`,
+    ]);
+    const shortened = async (hidden: string[]) => {
+      await owner.patch(base, { eventDetails: { hidden, labels: {} } });
+      return [...google.events.values()][2]?.description ?? "";
+    };
+    // One long text fits whole; two share the room, and what comes after them stays.
+    expect(await shortened(["question:q-size"])).toContain("a".repeat(4_998));
+    const both = await shortened([]);
+    expect(both.length).toBeLessThanOrEqual(8_000);
+    expect(both).toMatch(/Contexto: a{3000,}…\nEmpleados: b{3000,}…$/);
+
+    const wrong = await owner.patch(base, { eventDetails: { hidden: ["notes"], labels: {} } });
+    expect(wrong.status).toBe(400);
+  });
+
   it("copies an owner's own appointments there, with the call and the guest", async () => {
     const { owner, google, base, date, online, pablo, juan, juanClient, book } =
       await mainCalendarShop();
@@ -1158,6 +1357,35 @@ describe("the customer's time zone", () => {
     expect(next.email).toContain(`${addDays(date, 1)} 00:00 (Asia/Tokyo)`);
     const home = await sent((await book(call.id, "11:00")).body.appointment.code);
     expect(home.email).toContain(`${date} 11:00 (America/Bogota)`);
+  });
+
+  it("leaves the video call as it is: its whole link, or only its ID for a template button", async () => {
+    const { app, owner, base, call, book } = await awayShop();
+    const flow = await owner.post(`${base}/automations`, {
+      name: "Recordatorio",
+      trigger: "created",
+      actions: [
+        {
+          id: "hook",
+          type: "webhook",
+          url: "https://example.com/hook",
+          body: "json",
+          json: '{"link": "{{appointment.meeting_link}}", "buttons": ["{{appointment.meeting_id}}", ""]}',
+        },
+      ],
+    });
+    expect(flow.status).toBe(201);
+    const { code, meetingUrl } = (await book(call.id, "09:00")).body.appointment;
+    const [row] = await app.db
+      .select({ payload: automationDeliveries.payload })
+      .from(automationDeliveries)
+      .innerJoin(appointments, eq(appointments.id, automationDeliveries.appointmentId))
+      .where(eq(appointments.code, code));
+    expect(meetingUrl).toMatch(/^https:\/\/meet\.google\.com\/.+/);
+    expect(row?.payload).toEqual({
+      link: meetingUrl,
+      buttons: [meetingUrl.replace("https://meet.google.com/", ""), ""],
+    });
   });
 
   it("gives AI agents each time already on the customer's clock", async () => {
